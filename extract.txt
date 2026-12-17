@@ -1,0 +1,88 @@
+Save the Python script below as extract.py. Install Pillow and Playwright
+with Chromium. Set CHART_URL in your environment to the chart address.
+Run `python extract.py capture/responses/00-_questionData.txt > report.json`.
+The script serves the saved response locally through Playwright interception
+and blocks other requests. It reads both weeks and verifies every tooltip
+image against the point data before converting the displayed digits to integers.
+
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+from PIL import Image
+from playwright.sync_api import sync_playwright
+
+# Five-column by seven-row digit shapes observed in the tooltip PNGs.
+DIGITS = {
+    ".###./#...#/#..##/#.#.#/##..#/#...#/.###.": "0",
+    "..#../.##../..#../..#../..#../..#../.###.": "1",
+    ".###./#...#/....#/...#./..#../.#.../#####": "2",
+    "####./....#/....#/.###./....#/....#/####.": "3",
+    "...#./..##./.#.#./#..#./#####/...#./...#.": "4",
+    "#####/#..../#..../####./....#/....#/####.": "5",
+    ".###./#..../#..../####./#...#/#...#/.###.": "6",
+    "#####/....#/...#./..#../.#.../.#.../.#...": "7",
+    ".###./#...#/#...#/.###./#...#/#...#/.###.": "8",
+    ".###./#...#/#...#/.####/....#/....#/.###.": "9",
+}
+
+
+def decode_revenue(data_url):
+    png = base64.b64decode(data_url.split(",", 1)[1], validate=True)
+    with Image.open(io.BytesIO(png)) as image:
+        pixels = image.convert("L")
+    # The digit cells start 18 pixels apart. Each glyph pixel is 3 by 3.
+    digits = []
+    for start in range(3, pixels.width - 14, 18):
+        pattern = "/".join(
+            "".join(
+                "#" if pixels.getpixel((start + 1 + 3 * x, 7 + 3 * y)) < 128
+                else "."
+                for x in range(5)
+            )
+            for y in range(7)
+        )
+        if "#" in pattern:
+            digits.append(DIGITS[pattern])
+    return int("".join(digits))
+
+
+chart_url = os.environ["CHART_URL"]
+html = Path(sys.argv[1]).read_text(encoding="utf-8")
+payload = json.loads(re.search(r"const \{type,points\}\s*=\s*(\{[^\n]+\});", html)[1])
+points = {point["label"]: point["image"] for point in payload["points"]}
+values = {}
+
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch()
+    page = browser.new_page(service_workers="block")
+
+    def serve_capture(route):
+        if route.request.is_navigation_request() and route.request.url == chart_url:
+            route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
+        else:
+            route.abort()
+
+    page.route("**/*", serve_capture)
+    page.goto(chart_url)
+    assignment = page.locator("p").filter(has_text="Assignment ID:").locator("code").inner_text()
+    week_selector = page.locator("#range")
+    for option in week_selector.locator("option").all():
+        week_selector.select_option(option.get_attribute("value"))
+        for button in page.locator("#dates button").all():
+            date = button.inner_text()
+            button.click()
+            tooltip = page.locator("#tooltip")
+            assert tooltip.inner_text().strip() == f"{date} · USD"
+            data_url = tooltip.locator("img").get_attribute("src")
+            assert data_url == points[date]
+            assert date not in values
+            values[date] = decode_revenue(data_url)
+    browser.close()
+
+assert values.keys() == points.keys()
+print(json.dumps({"assignment": assignment, "values": values}, indent=2))
